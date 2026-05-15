@@ -142,17 +142,92 @@ spotless {
 
 npmInstall.dependsOn("processTestResources")
 
+def swaggerCodegenVersion = "3.0.63"
+def repositoryRoot = projectDir.parentFile.parentFile
+def javaProjectDir = projectDir.parentFile
+def defaultModelsDir = new File(repositoryRoot.parentFile, "selling-partner-api-models/models")
+def swaggerCodegenJar = layout.buildDirectory.file("tools/swagger-codegen-cli-${swaggerCodegenVersion}.jar")
+
+tasks.register("downloadSwaggerCodegen") {
+	group = "spapi"
+	description = "Downloads swagger-codegen CLI used to generate the Java SDK."
+	outputs.file(swaggerCodegenJar)
+
+	doLast {
+		def target = swaggerCodegenJar.get().asFile
+		target.parentFile.mkdirs()
+		new URL("https://repo1.maven.org/maven2/io/swagger/codegen/v3/swagger-codegen-cli/${swaggerCodegenVersion}/swagger-codegen-cli-${swaggerCodegenVersion}.jar").withInputStream { input ->
+			target.withOutputStream { output -> output << input }
+		}
+	}
+}
+
+tasks.register("cleanGeneratedSpApi", Delete) {
+	group = "spapi"
+	description = "Deletes generated Java SDK sources before regeneration."
+	delete fileTree("src/main/java/software/amazon/spapi") { include "**/*" }
+	delete fileTree("src/test/java/software/amazon/spapi") { include "**/*" }
+	delete ".swagger-codegen"
+}
+
+tasks.register("generateJavaSdk") {
+	group = "spapi"
+	description = "Regenerates the Java SDK from selling-partner-api-models. Use -PspApiModelsDir=/path/to/models if the models repo is not a sibling directory."
+	dependsOn("downloadSwaggerCodegen", "cleanGeneratedSpApi")
+
+	doLast {
+		def modelsDir = project.hasProperty("spApiModelsDir") ? file(project.property("spApiModelsDir")) : defaultModelsDir
+		if (!modelsDir.isDirectory()) {
+			throw new GradleException("SP-API models directory not found: ${modelsDir}. Clone selling-partner-api-models next to this repo or pass -PspApiModelsDir=/path/to/models.")
+		}
+
+		def workflowFile = new File(repositoryRoot, ".github/workflows/build-java-sdk.yml")
+		def commandPrefix = "java -jar swagger-codegen-cli-${swaggerCodegenVersion}.jar "
+		def modelPrefix = "../../selling-partner-api-models/models/"
+		def commands = workflowFile.readLines()
+				.collect { it.trim() }
+				.findAll { it.startsWith(commandPrefix + "generate") }
+				.collect { line ->
+					line = line.replaceAll(/\s+&&\s+\\$/, "")
+					line.substring(commandPrefix.length()).split(/\s+/) as List
+				}
+
+		if (commands.isEmpty()) {
+			throw new GradleException("No Java generation commands found in ${workflowFile}.")
+		}
+
+		def javaExecutable = new File(System.getProperty("java.home"), "bin/java${System.getProperty("os.name").toLowerCase().contains("win") ? ".exe" : ""}")
+		commands.eachWithIndex { codegenArgs, index ->
+			def inputIndex = codegenArgs.indexOf("-i")
+			if (inputIndex >= 0 && codegenArgs[inputIndex + 1].startsWith(modelPrefix)) {
+				codegenArgs[inputIndex + 1] = new File(modelsDir, codegenArgs[inputIndex + 1].substring(modelPrefix.length())).absolutePath
+			}
+
+			logger.lifecycle("Generating Java SDK ({}/${}) from {}", index + 1, commands.size(), codegenArgs[inputIndex + 1])
+			exec {
+				workingDir javaProjectDir
+				executable javaExecutable.absolutePath
+				args "-jar", swaggerCodegenJar.get().asFile.absolutePath
+				args codegenArgs
+			}
+		}
+
+		project.delete ".swagger-codegen"
+		project.copy {
+			from new File(repositoryRoot, "resources")
+			into "src/main/resources"
+		}
+	}
+}
+
 dependencies {
 	implementation 'io.swagger:swagger-annotations:1.6.9'
 	implementation 'com.squareup.okhttp3:okhttp:4.12.0'
 	implementation 'com.google.code.gson:gson:2.10.1'
 	implementation 'io.gsonfire:gson-fire:1.8.5'
-	implementation 'org.threeten:threetenbp:1.6.5'
 	implementation 'io.swagger.core.v3:swagger-annotations:2.2.16'
 	implementation 'com.squareup.okio:okio:3.9.1'
 	implementation 'org.apache.commons:commons-lang3:3.17.0'
-	implementation 'com.bucket4j:bucket4j_jdk11-core:8.14.0'
-	implementation 'org.yaml:snakeyaml:2.4'
 	compileOnly 'org.projectlombok:lombok:1.18.34'
 	annotationProcessor 'org.projectlombok:lombok:1.18.34'
 	testImplementation 'org.junit.jupiter:junit-jupiter-api:5.11.3'
